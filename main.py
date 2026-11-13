@@ -1,4 +1,3 @@
-
 import configparser
 import json
 import logging
@@ -7,7 +6,7 @@ import sys
 import time
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
-from pathlib import Path 
+from pathlib import Path
 
 import openpyxl
 from copy import copy
@@ -20,14 +19,21 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 # When packed as an exe, config.ini, browser\ and the Excel log sit next to the exe.
-BASE = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+BASE = (
+    Path(sys.executable).parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
 log = logging.getLogger("Gold Rate")
+
 
 class SetupError(Exception):
     """Something is wrong with config.ini or the browser files."""
 
+
 class SiteError(Exception):
     """One site could not give a valid rate."""
+
 
 def lines(value):
     return [ln.strip() for ln in value.splitlines() if ln.strip()]
@@ -50,7 +56,9 @@ def load_config(path=BASE / "config.ini"):
     for key in ("chrome_path", "driver_path"):
         file = BASE / parser["browser"][key]
         if not file.exists():
-            raise SetupError(f"[browser] {key} points to a file that does not exist: {file}")
+            raise SetupError(
+                f"[browser] {key} points to a file that does not exist: {file}"
+            )
     return parser
 
 
@@ -92,9 +100,15 @@ def open_tabs(driver, cfg):
         try:
             driver.get(cfg[site]["url"])
         except TimeoutException:
-            log.warning("%s: page is slow, will read what has loaded", cfg[site]["name"])
+            log.warning(
+                "%s: page is slow, will read what has loaded", cfg[site]["name"]
+            )
         except WebDriverException as exc:
-            log.error("%s: could not open page: %s", cfg[site]["name"], str(exc).splitlines()[0])
+            log.error(
+                "%s: could not open page: %s",
+                cfg[site]["name"],
+                str(exc).splitlines()[0],
+            )
     return handles
 
 
@@ -121,7 +135,9 @@ def validate(rate, tola, cfg):
     v, units = cfg["validation"], cfg["units"]
     low, high = Decimal(v["min_rate"]), Decimal(v["max_rate"])
     if not (low <= rate <= high):
-        raise SiteError(f"Rate {rate:,} is outside the allowed range {low:,} to {high:,}")
+        raise SiteError(
+            f"Rate {rate:,} is outside the allowed range {low:,} to {high:,}"
+        )
     if tola is not None:
         expected = tola * 10 / Decimal(units["tola_grams"])
         gap = abs(rate - expected) / expected * 100
@@ -142,7 +158,7 @@ def read_site(driver, handle, site, cfg):
     for attempt in range(1, attempts + 1):
         deadline = time.time() + b.getint("page_timeout_seconds")
         text = ""
-        while time.time() < deadline:  
+        while time.time() < deadline:
             text = page_text(driver)
             rate, tola = read_values(text, site_cfg)
             if rate is not None:
@@ -150,7 +166,9 @@ def read_site(driver, handle, site, cfg):
             time.sleep(1)
         if rate is not None:
             break
-        log.warning("%s: rate not found (attempt %d/%d)", site_cfg["name"], attempt, attempts)
+        log.warning(
+            "%s: rate not found (attempt %d/%d)", site_cfg["name"], attempt, attempts
+        )
         if attempt < attempts:
             time.sleep(b.getint("retry_wait_seconds"))
             driver.refresh()
@@ -226,8 +244,12 @@ def setup_logging(cfg=None):
         log_file = BASE / cfg["run"]["log_file"]
         log_file.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
-    logging.basicConfig(level=logging.INFO, handlers=handlers, force=True,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=handlers,
+        force=True,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
 
 
 # Websites for open-only mode (no config.ini needed)
@@ -240,8 +262,11 @@ URLS = [
 def set_forex_date_today(driver):
     """forex.pk does not update its date by itself: pick today's date and press Show."""
     today = datetime.now()
-    for field, value in (("day", f"{today.day:02d}"), ("month", f"{today.month:02d}"),
-                         ("year", str(today.year))):
+    for field, value in (
+        ("day", f"{today.day:02d}"),
+        ("month", f"{today.month:02d}"),
+        ("year", str(today.year)),
+    ):
         Select(driver.find_element(By.ID, field)).select_by_value(value)
     old_page = driver.find_element(By.TAG_NAME, "html")
     driver.find_element(By.ID, "btnShow").click()
@@ -250,77 +275,138 @@ def set_forex_date_today(driver):
 
 def read_forex(driver):
     text = WebDriverWait(driver, 30).until(
-        lambda d: page_text(d) if re.search(r"per\s+10\s+Gram", page_text(d)) else None)
+        lambda d: page_text(d) if re.search(r"per\s+10\s+Gram", page_text(d)) else None
+    )
     # "Gold Price in Pakistan" table: 24K Gold column, per 10 Gram row
     return re.search(r"per\s+10\s+Gram\s+Rs\.?\s*([\d,]+)", text).group(1)
 
 
 def read_pakbiz(driver):
     text = WebDriverWait(driver, 30).until(
-        lambda d: page_text(d) if re.search(r"24K", page_text(d)) else None)
+        lambda d: page_text(d) if re.search(r"24K", page_text(d)) else None
+    )
     return re.search(r"24K\s+Rs\.?\s*[\d,]+\s+Rs\.?\s*([\d,]+)", text).group(1)
 
 
-LOG_FILE = BASE / "gold rate logs.xlsx"
-LOG_SHEET = "Gold Rate Log"
+parser = configparser.ConfigParser(interpolation=None)
+parser.read(BASE / "config.ini", encoding="utf-8")
+
+LOG_FILE = BASE / parser["DEFAULT"]["file_name"]
+LOG_SHEET = parser["DEFAULT"]["sheet_name"]
+
 
 def log_to_excel(forex, pakbiz, extra=None):
-    """Write today's time and rates into today's row of the log sheet (adds the row if missing).
-
-    Columns are found by their header names, so moving or inserting columns in Excel is safe.
-    `extra` is {header: value}; a header that does not exist yet is added after the last one.
     """
+    Excel layout:
+    Column B = Date (dd/mmm/yy)
+    Column C = Forex rate
+    Column E = PakBiz rate
+
+    Updates today's existing row or creates a new row.
+    Preserves formatting and formulas in other columns.
+    """
+
     now = datetime.now()
+
     wb = openpyxl.load_workbook(LOG_FILE)
     ws = wb[LOG_SHEET] if LOG_SHEET in wb.sheetnames else wb.active
-    header = next((r for r in range(1, 11)
-                   if {"Date", "Forex rate"} <= {str(c.value).strip() for c in ws[r]}), None)
-    if header is None:
-        raise SetupError(f"{LOG_FILE.name}: cannot find the header row (Date, Forex rate, ...)")
-    col = {str(c.value).strip(): c.column for c in ws[header] if c.value}
-    missing = [h for h in ("Time", "Date", "Day", "Forex rate", "PakBiz rate") if h not in col]
-    if missing:
-        raise SetupError(f"{LOG_FILE.name}: is missing the column(s) {', '.join(missing)}")
 
+    # Find today's existing row
     row = None
-    last = header
-    for r in range(header + 1, ws.max_row + 1):
-        value = ws.cell(r, col["Date"]).value
+    last = 1  # Row 1 contains headers
+
+    for r in range(2, ws.max_row + 1):
+        value = ws.cell(r, 2).value  # Column B: Date
+
         if value is None:
             break
-        last = r
-        if isinstance(value, datetime) and value.date() == now.date():
-            row = r
-    if row is None:  # new day: copy the look and formulas of the row above
-        row = last + 1
-        for c in range(1, ws.max_column + 1):
-            src, dst = ws.cell(last, c), ws.cell(row, c)
-            dst._style = copy(src._style)
-            if isinstance(src.value, str) and src.value.startswith("="):
-                dst.value = Translator(src.value, origin=src.coordinate).translate_formula(dst.coordinate)
-        ws.row_dimensions[row].height = ws.row_dimensions[last].height
-        ws.cell(row, col["Date"], datetime(now.year, now.month, now.day))
 
-    for c in ("Time", "Forex rate", "PakBiz rate"):  # keep the sheet's look if the cell is unformatted
-        cell, above = ws.cell(row, col[c]), ws.cell(row - 1, col[c])
-        if not cell.has_style and row - 1 > header:
-            cell._style = copy(above._style)
-    ws.cell(row, col["Time"], now.time().replace(microsecond=0))
-    ws.cell(row, col["Forex rate"], int(forex.replace(",", "")))
-    ws.cell(row, col["PakBiz rate"], int(pakbiz.replace(",", "")))
+        try:
+            if isinstance(value, datetime):
+                saved_date = value.date()
+            elif isinstance(value, str):
+                saved_date = datetime.strptime(value.strip(), "%d/%b/%y").date()
+            else:
+                continue
+
+            last = r
+
+            if saved_date == now.date():
+                row = r
+                break
+
+        except ValueError:
+            continue
+
+    # Create new row if today's date does not exist
+    if row is None:
+        row = last + 1
+
+        # Copy formatting and formulas from previous row
+        for c in range(1, ws.max_column + 1):
+            src = ws.cell(last, c)
+            dst = ws.cell(row, c)
+
+            dst._style = copy(src._style)
+
+            if isinstance(src.value, str) and src.value.startswith("="):
+                dst.value = Translator(
+                    src.value, origin=src.coordinate
+                ).translate_formula(dst.coordinate)
+
+        ws.row_dimensions[row].height = ws.row_dimensions[last].height
+
+    # Column B: Date
+    date_cell = ws.cell(row, 2)
+    date_cell.value = datetime(now.year, now.month, now.day)
+    date_cell.number_format = "dd/mmm/yy"
+
+    # Column C: Forex rate
+    ws.cell(row, 3).value = int(str(forex).replace(",", ""))
+
+    # Column E: PakBiz rate
+    ws.cell(row, 5).value = int(str(pakbiz).replace(",", ""))
+
+    # Preserve optional extra-column functionality
     for name, value in (extra or {}).items():
-        if name not in col:
-            col[name] = max(col.values()) + 1
-            head, prev = ws.cell(header, col[name]), ws.cell(header, col[name] - 1)
-            head.value, head._style = name, copy(prev._style)
+
+        headers = {
+            str(ws.cell(1, c).value).strip(): c
+            for c in range(1, ws.max_column + 1)
+            if ws.cell(1, c).value is not None
+        }
+
+        if name not in headers:
+            new_col = ws.max_column + 1
+
+            head = ws.cell(1, new_col)
+            prev = ws.cell(1, new_col - 1)
+
+            head.value = name
+            head._style = copy(prev._style)
             ws.column_dimensions[head.column_letter].width = 16
-        cell = ws.cell(row, col[name], value)
-        cell._style = copy(ws.cell(row, 4)._style) if isinstance(value, (int, float)) else cell._style
+
+            headers[name] = new_col
+
+        cell = ws.cell(row, headers[name], value)
+
+        if isinstance(value, (int, float)):
+            cell._style = copy(ws.cell(row, 3)._style)
+
+    # Save workbook
     try:
         wb.save(LOG_FILE)
+
     except PermissionError:
-        raise SetupError(f"Cannot save {LOG_FILE.name}. Close it in Excel and run again.")
-    log.info("Saved %s to row %d of %s", now.strftime("%A %d-%b-%Y %H:%M"), row, LOG_FILE.name)
+        raise SetupError(
+            f"Cannot save {LOG_FILE.name}. Close it in Excel and run again."
+        )
+
+    log.info(
+        "Saved Date, Forex and PakBiz rates to row %d of %s",
+        row,
+        LOG_FILE.name,
+    )
 
 
 def open_only():
@@ -329,7 +415,11 @@ def open_only():
     options.binary_location = str(BASE / "browser" / "chrome-win64" / "chrome.exe")
     options.page_load_strategy = "eager"
     options.add_argument("--start-maximized")
-    service = Service(executable_path=str(BASE / "browser" / "chromedriver-win64" / "chromedriver.exe"))
+    service = Service(
+        executable_path=str(
+            BASE / "browser" / "chromedriver-win64" / "chromedriver.exe"
+        )
+    )
     driver = webdriver.Chrome(service=service, options=options)
     driver.set_page_load_timeout(60)
     try:
@@ -366,7 +456,10 @@ def main():
     setup_logging()
     if "--scrape" not in sys.argv:  # default: open the sites, read rates, log to Excel
         if datetime.now().weekday() == 6:
-            log.info("Today is %s. Sundays are skipped, nothing to do.", datetime.now().strftime("%A"))
+            log.info(
+                "Today is %s. Sundays are skipped, nothing to do.",
+                datetime.now().strftime("%A"),
+            )
             return 0
         try:
             return open_only()
@@ -383,7 +476,9 @@ def main():
 
     print()
     for e in result["rates"]:
-        shown = f"Rs. {e['rate']:,.2f}" if e["status"] == "ok" else f"FAILED - {e['error']}"
+        shown = (
+            f"Rs. {e['rate']:,.2f}" if e["status"] == "ok" else f"FAILED - {e['error']}"
+        )
         print(f"{e['source']:<10} {shown}")
     for w in result["warnings"]:
         print("WARNING:", w)
