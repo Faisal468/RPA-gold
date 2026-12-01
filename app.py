@@ -78,27 +78,27 @@ def start_browser():
 
 
 def fetch_rates():
-    """Open a hidden browser, read both sites, return (forex, pakbiz) as ints."""
+    """Read both sites sequentially and return (sarmaaya, pakbiz) as ints."""
     driver = start_browser()
     driver.set_page_load_timeout(60)
     try:
-        tabs = []
-        for i, url in enumerate(core.URLS):
-            if i > 0:
-                driver.switch_to.new_window("tab")
-            tabs.append(driver.current_window_handle)
-            try:
-                driver.get(url)
-            except TimeoutException:
-                pass
-        driver.switch_to.window(tabs[0])
-        forex = core.read_forex(driver)
+        try:
+            driver.get(core.URLS[0])
+        except TimeoutException:
+            pass
+        sarmaaya = core.read_sarmaaya(driver)
         save_proof(
             driver,
-            "//td[normalize-space()='per 10 Gram']/ancestor::tr[1]",
-            "Forex.png",
+            "//table[.//th[normalize-space()='Gold Rate'] "
+            "and .//th[normalize-space()='24K Gold']]"
+            "//tr[td[normalize-space()='Per 10 Gram']]",
+            "Sarmaaya.png",
         )
-        driver.switch_to.window(tabs[1])
+
+        try:
+            driver.get(core.URLS[1])
+        except TimeoutException:
+            pass
         pakbiz = core.read_pakbiz(driver)
         save_proof(
             driver,
@@ -107,7 +107,7 @@ def fetch_rates():
         )
     finally:
         driver.quit()
-    return int(forex.replace(",", "")), int(pakbiz.replace(",", ""))
+    return int(sarmaaya.replace(",", "")), int(pakbiz.replace(",", ""))
 
 
 def weekly_average(today_avg):
@@ -140,7 +140,7 @@ def weekly_average(today_avg):
 SAME_RATE_DAYS = 6
 
 
-def same_rate_alerts(forex, pakbiz):
+def same_rate_alerts(sarmaaya, pakbiz):
     """Warnings for any source unchanged for SAME_RATE_DAYS or more days in a row."""
     rates = {}
     try:
@@ -156,11 +156,11 @@ def same_rate_alerts(forex, pakbiz):
         wb.close()
     except FileNotFoundError:
         pass
-    rates[datetime.now().date()] = (forex, pakbiz)
+    rates[datetime.now().date()] = (sarmaaya, pakbiz)
     history = [rates[d] for d in sorted(rates)]
 
     alerts = []
-    for i, name in enumerate(("Forex.pk", "PakBiz")):
+    for i, name in enumerate(("Sarmaaya PK", "PakBiz")):
         values = [h[i] for h in history]
         run = 0
         for v in reversed(values):
@@ -592,14 +592,18 @@ class App(ctk.CTk):
         popup.after(10000, popup.destroy)
 
     # ---- screen 2: rates + submit ----
-    def show_rates(self, forex, pakbiz):
-        average = (Decimal(forex) + Decimal(pakbiz)) / 2
+    def show_rates(self, sarmaaya, pakbiz):
+        average = (Decimal(sarmaaya) + Decimal(pakbiz)) / 2
         average = int(average.quantize(Decimal(1), rounding=ROUND_HALF_UP))
         weekly = int(round(weekly_average(average)))
         diff = average - weekly
         self.needs_manual = abs(diff) > self.limit
         self.data = dict(
-            forex=forex, pakbiz=pakbiz, average=average, weekly=weekly, diff=diff
+            sarmaaya=sarmaaya,
+            pakbiz=pakbiz,
+            average=average,
+            weekly=weekly,
+            diff=diff,
         )
         color = RED if self.needs_manual else GREEN
 
@@ -607,7 +611,7 @@ class App(ctk.CTk):
         card = ctk.CTkFrame(f, fg_color="#FAF7F0", corner_radius=12)
         card.pack(fill="x", padx=24, pady=(14, 10))
         rows = [
-            ("Forex rate", forex, "#222"),
+            ("Sarmaaya PK rate", sarmaaya, "#222"),
             ("PakBiz rate", pakbiz, "#222"),
             ("Average", average, GOLD),
             ("Weekly Avg", weekly, "#222"),
@@ -665,7 +669,7 @@ class App(ctk.CTk):
         # Save to Excel log.
         try:
             core.log_to_excel(
-                str(d["forex"]),
+                str(d["sarmaaya"]),
                 str(d["pakbiz"]),
                 extra={
                     "Final rate": final,

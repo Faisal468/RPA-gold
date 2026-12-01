@@ -15,8 +15,7 @@ from selenium import webdriver
 from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import Select, WebDriverWait
+from selenium.webdriver.support.ui import WebDriverWait
 
 # When packed as an exe, config.ini, browser\ and the Excel log sit next to the exe.
 BASE = (
@@ -254,31 +253,38 @@ def setup_logging(cfg=None):
 
 # Websites for open-only mode (no config.ini needed)
 URLS = [
-    "https://www.forex.pk/bullion-rates.php",
+    "https://sarmaaya.pk/commodities/gold",
     "https://pakbiz.com/gold-rate/",
 ]
 
 
-def set_forex_date_today(driver):
-    """forex.pk does not update its date by itself: pick today's date and press Show."""
-    today = datetime.now()
-    for field, value in (
-        ("day", f"{today.day:02d}"),
-        ("month", f"{today.month:02d}"),
-        ("year", str(today.year)),
-    ):
-        Select(driver.find_element(By.ID, field)).select_by_value(value)
-    old_page = driver.find_element(By.TAG_NAME, "html")
-    driver.find_element(By.ID, "btnShow").click()
-    WebDriverWait(driver, 30).until(EC.staleness_of(old_page))
-
-
-def read_forex(driver):
-    text = WebDriverWait(driver, 30).until(
-        lambda d: page_text(d) if re.search(r"per\s+10\s+Gram", page_text(d)) else None
+def read_sarmaaya(driver):
+    """Read the 24K per-10-gram price from Sarmaaya's Gold Rate table."""
+    table_xpath = (
+        "//table[.//th[normalize-space()='Gold Rate'] "
+        "and .//th[normalize-space()='24K Gold']]"
     )
-    # "Gold Price in Pakistan" table: 24K Gold column, per 10 Gram row
-    return re.search(r"per\s+10\s+Gram\s+Rs\.?\s*([\d,]+)", text).group(1)
+    table = WebDriverWait(driver, 30).until(
+        lambda d: d.find_element(By.XPATH, table_xpath)
+    )
+    headers = table.find_elements(By.XPATH, ".//th")
+    try:
+        rate_column = [header.text.strip() for header in headers].index("24K Gold")
+    except ValueError as exc:
+        raise SiteError("Sarmaaya's Gold Rate table has no 24K Gold column") from exc
+    row = table.find_element(
+        By.XPATH, ".//tr[td[normalize-space()='Per 10 Gram']]"
+    )
+    cells = row.find_elements(By.TAG_NAME, "td")
+    if len(cells) <= rate_column:
+        raise SiteError("Sarmaaya's Per 10 Gram row has no 24K Gold value")
+    match = re.fullmatch(r"([\d,]+)", cells[rate_column].text.strip())
+    if not match:
+        raise SiteError(
+            f"Could not read the 24K Per 10 Gram price from Sarmaaya: "
+            f"{cells[rate_column].text!r}"
+        )
+    return match.group(1)
 
 
 def read_pakbiz(driver):
@@ -295,11 +301,11 @@ LOG_FILE = BASE / parser["DEFAULT"]["file_name"]
 LOG_SHEET = parser["DEFAULT"]["sheet_name"]
 
 
-def log_to_excel(forex, pakbiz, extra=None):
+def log_to_excel(sarmaaya, pakbiz, extra=None):
     """
     Excel layout:
     Column B = Date (dd/mmm/yy)
-    Column C = Forex rate
+    Column C = Sarmaaya PK rate
     Column E = PakBiz rate
 
     Updates today's existing row or creates a new row.
@@ -361,8 +367,8 @@ def log_to_excel(forex, pakbiz, extra=None):
     date_cell.value = datetime(now.year, now.month, now.day)
     date_cell.number_format = "dd/mmm/yy"
 
-    # Column C: Forex rate
-    ws.cell(row, 3).value = int(str(forex).replace(",", ""))
+    # Column C: Sarmaaya PK rate
+    ws.cell(row, 3).value = int(str(sarmaaya).replace(",", ""))
 
     # Column E: PakBiz rate
     ws.cell(row, 5).value = int(str(pakbiz).replace(",", ""))
@@ -403,14 +409,14 @@ def log_to_excel(forex, pakbiz, extra=None):
         )
 
     log.info(
-        "Saved Date, Forex and PakBiz rates to row %d of %s",
+        "Saved Date, Sarmaaya PK and PakBiz rates to row %d of %s",
         row,
         LOG_FILE.name,
     )
 
 
 def open_only():
-    """Start the bundled Chrome, open both sites, set the forex date to today, read 24K gold."""
+    """Start the bundled Chrome, open both sites, and read 24K gold."""
     options = webdriver.ChromeOptions()
     options.binary_location = str(BASE / "browser" / "chrome-win64" / "chrome.exe")
     options.page_load_strategy = "eager"
@@ -437,15 +443,18 @@ def open_only():
         driver.switch_to.window(tabs[0])
         print()
         print(f"Date: {datetime.now():%d %b %Y}  (24K gold, per 10 gram)")
-        forex = read_forex(driver)
+        sarmaaya = read_sarmaaya(driver)
         driver.switch_to.window(tabs[1])
         pakbiz = read_pakbiz(driver)
-        rates = [Decimal(forex.replace(",", "")), Decimal(pakbiz.replace(",", ""))]
+        rates = [
+            Decimal(sarmaaya.replace(",", "")),
+            Decimal(pakbiz.replace(",", "")),
+        ]
         average = (sum(rates) / len(rates)).quantize(Decimal(1), rounding=ROUND_HALF_UP)
-        print("Forex.pk :", forex)
+        print("Sarmaaya :", sarmaaya)
         print("Pakbiz   :", pakbiz)
         print(f"Average  : {average:,}")
-        log_to_excel(forex, pakbiz)
+        log_to_excel(sarmaaya, pakbiz)
         input("Press Enter here to close the browser...")
     finally:
         driver.quit()
