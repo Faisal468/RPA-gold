@@ -4,6 +4,7 @@ os.environ["SE_AVOID_STATS"] = "true"
 
 import configparser
 import getpass
+import io
 import logging
 import queue
 import re
@@ -14,6 +15,7 @@ from tkinter import messagebox
 
 import customtkinter as ctk
 import openpyxl
+from PIL import Image
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
@@ -36,8 +38,8 @@ def load_settings():
     return parser.getint("settings", "difference_limit", fallback=5000)
 
 
-def save_proof(driver, row_xpath, filename):
-    """Screenshot the rate table (target row highlighted) into proof\\<dd Mon yyyy>\\<filename>."""
+def capture_proof(driver, row_xpath, name):
+    """Screenshot the rate table (target row highlighted) and return it as a PIL image."""
     row = driver.find_element(By.XPATH, row_xpath)
     driver.execute_script(
         "arguments[0].scrollIntoView({block:'center'});"
@@ -45,10 +47,25 @@ def save_proof(driver, row_xpath, filename):
         row,
     )
     table = row.find_element(By.XPATH, "./ancestor::table[1]")
+    png = table.screenshot_as_png
+    if not png:
+        raise SetupError(f"Could not capture the proof screenshot for {name}")
+    return Image.open(io.BytesIO(png)).convert("RGB")
+
+
+def save_combined_proof(images, filename="Gold Rate Proof.png"):
+    """Stack the proof images in one fixed frame: same width, centred, white background."""
+    pad = 20
+    width = max(img.width for img in images) + 2 * pad
+    height = sum(img.height for img in images) + pad * (len(images) + 1)
+    frame = Image.new("RGB", (width, height), "white")
+    y = pad
+    for img in images:
+        frame.paste(img, ((width - img.width) // 2, y))
+        y += img.height + pad
     folder = BASE / "proof" / datetime.now().strftime("%d %b %Y")
     folder.mkdir(parents=True, exist_ok=True)
-    if not table.screenshot(str(folder / filename)):
-        raise SetupError(f"Could not save the proof screenshot {filename}")
+    frame.save(folder / filename)
 
 
 def start_browser():
@@ -87,12 +104,12 @@ def fetch_rates():
         except TimeoutException:
             pass
         sarmaaya = core.read_sarmaaya(driver)
-        save_proof(
+        proof_sarmaaya = capture_proof(
             driver,
             "//table[.//th[normalize-space()='Gold Rate'] "
             "and .//th[normalize-space()='24K Gold']]"
             "//tr[td[normalize-space()='Per 10 Gram']]",
-            "Sarmaaya.png",
+            "Sarmaaya",
         )
 
         try:
@@ -100,11 +117,12 @@ def fetch_rates():
         except TimeoutException:
             pass
         pakbiz = core.read_pakbiz(driver)
-        save_proof(
+        proof_pakbiz = capture_proof(
             driver,
             "//td[normalize-space()='24K']/ancestor::tr[1]",
-            "PakBiz.png",
+            "PakBiz",
         )
+        save_combined_proof([proof_sarmaaya, proof_pakbiz])
     finally:
         driver.quit()
     return int(sarmaaya.replace(",", "")), int(pakbiz.replace(",", ""))
