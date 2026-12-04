@@ -1,7 +1,9 @@
 import configparser
 import logging
 import sys
+import time as clock
 from datetime import datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from selenium import webdriver
@@ -27,6 +29,10 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 LOG_FILE = LOG_DIR / "portal.log"
 WAIT_TIME = 20
+PORTAL1_SUBMIT_XPATH = (
+    '//*[@id="mat-tab-content-0-0"]/div/app-screen-toolbar'
+    "/div/mat-toolbar/div/button[4]/span[2]"
+)
 
 
 # --------------------------------------------------
@@ -202,10 +208,28 @@ def update_portal1_gold_parameters(driver, gold_rate):
     field.send_keys(Keys.ENTER)
     logging.info("Pressed Enter on Gold Parameter date field.")
 
-    enter_input_value(driver, '//input[@id="GOLD-RATE-1"]', gold_rate, "Gold Rate 1")
+    rate_field = enter_input_value(
+        driver, '//input[@id="GOLD-RATE-1"]', gold_rate, "Gold Rate 1"
+    )
+    rate_field.send_keys(Keys.TAB)  # let the page register the value
+    clock.sleep(2)
+
+    # Never submit unless the box holds exactly the intended rate.
+    shown = (rate_field.get_attribute("value") or "").replace(",", "").strip()
+    try:
+        matches = Decimal(shown) == Decimal(gold_rate)
+    except InvalidOperation:
+        matches = False
+    if not matches:
+        raise ValueError(
+            f"Not submitted: the rate box shows '{shown}' instead of {gold_rate}"
+        )
+
+    click_xpath(driver, PORTAL1_SUBMIT_XPATH, "T24 Submit button")
+    clock.sleep(5)  # give T24 time to send it before the next portal opens
 
     logging.info(
-        "Portal 1 complete. Date: %s | Rate: %s. No further submission performed.",
+        "Portal 1 Submit clicked. Date: %s | Rate: %s. Check T24 for the result.",
         run_date,
         gold_rate,
     )
@@ -260,33 +284,47 @@ def update_portal2_gold_rate(driver, portal_name, gold_rate):
 
     logging.info("Using Gold Rate: %s", gold_rate)
 
-    enter_input_value(driver, '//input[@id="GoldRate"]', gold_rate, "Gold Rate")
-
-    driver.execute_script(
-        "document.querySelector('#StartDate').value = arguments[0];",
-        start_datetime.strftime("%m/%d/%Y, %H:%M"),
+    rate_field = enter_input_value(
+        driver, '//input[@id="GoldRate"]', gold_rate, "Gold Rate"
     )
+
+    date_fields = []
+    for field_id, value in (("StartDate", start_datetime), ("EndDate", end_datetime)):
+        field = driver.find_element(By.ID, field_id)
+        text = format_portal_datetime(field, value)  # matches the input's type
+        driver.execute_script(
+            "arguments[0].value = arguments[1];"
+            "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
+            "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));",
+            field,
+            text,
+        )
+        logging.info("%s set via JS: %s", field_id, text)
+        date_fields.append((field_id, field, text))
+
+    clock.sleep(2)
+
+    # Never submit unless all three boxes hold the intended values.
+    shown_rate = (rate_field.get_attribute("value") or "").replace(",", "").strip()
+    try:
+        rate_ok = Decimal(shown_rate) == Decimal(gold_rate)
+    except InvalidOperation:
+        rate_ok = False
+    wrong = [] if rate_ok else ["Gold Rate"]
+    wrong += [
+        field_id
+        for field_id, field, text in date_fields
+        if field.get_attribute("value") != text
+    ]
+    if wrong:
+        raise ValueError(f"Not submitted: wrong value in {', '.join(wrong)}")
+
+    click_xpath(driver, '//button[@type="submit"]', f"{portal_name} Submit button")
+    clock.sleep(5)  # give the portal time to send it before the next one opens
+
     logging.info(
-        "Start Date/Time set via JS: %s", start_datetime.strftime("%m/%d/%Y, %H:%M")
-    )
-
-    driver.execute_script(
-        "document.querySelector('#EndDate').value = arguments[0];",
-        end_datetime.strftime("%m/%d/%Y, %H:%M"),
-    )
-    logging.info(
-        "End Date/Time set via JS: %s", end_datetime.strftime("%m/%d/%Y, %H:%M")
-    )
-
-    # - submit_button = driver.find_element(By.XPATH, "//button[@type="submit"]")
-    # - driver.execute_script("arguments[0].scrollIntoView(true);", submit_button)
-    # ----
-
-    logging.info(
-        "%s fields populated. Start: %s | End: %s | Rate: %s. No submit performed.",
+        "%s Submit clicked. Rate: %s. Check the portal for the result.",
         portal_name,
-        start_datetime.strftime("%m/%d/%Y, %H:%M"),
-        end_datetime.strftime("%m/%d/%Y, %H:%M"),
         gold_rate,
     )
 
@@ -301,6 +339,8 @@ def update_portal3_gold_rate(driver, portal_name, gold_rate):
 
     logging.info("Starting %s Gold Rate workflow.", portal_name)
 
+    click_xpath(driver, '//*[@id="kt_header_menu"]/ul/li[2]/a', "Header menu")
+
     click_xpath(
         driver,
         "//span[contains(text(), 'Gold Rate (24k, 10 Gms)')]",
@@ -314,19 +354,59 @@ def update_portal3_gold_rate(driver, portal_name, gold_rate):
         EC.presence_of_element_located((By.XPATH, '//input[@name="defaultValue"]'))
     )
 
-    # ---click_xpath(driver, "//button[@type="submit"]", "Submit button")
-    # ---wait = WebDriverWait(driver, WAIT_TIME)
-    # ---field = wait.until(
-    # ---   EC
-
     driver.execute_script("arguments[0].scrollIntoView(true);", field)
     driver.execute_script("arguments[0].click();", field)
     driver.execute_script("arguments[0].value = '';", field)
     field.clear()
     field.send_keys(str(gold_rate))
 
+    field.send_keys(Keys.TAB)  # let the page register the value
+    clock.sleep(2)
+
+    # Never submit unless the box holds exactly the intended rate.
+    shown = (field.get_attribute("value") or "").replace(",", "").strip()
+    try:
+        matches = Decimal(shown) == Decimal(gold_rate)
+    except InvalidOperation:
+        matches = False
+    if not matches:
+        raise ValueError(
+            f"Not submitted: the rate box shows '{shown}' instead of {gold_rate}"
+        )
+
+    click_xpath(driver, '//button[@type="submit"]', f"{portal_name} Submit button")
+    clock.sleep(5)  # let the list refresh with the new value
+
+    # The check box can be hidden behind its styled label, so click it with JS.
+    checkbox = wait.until(
+        EC.presence_of_element_located(
+            (
+                By.XPATH,
+                '//*[@id="kt_content"]/div/div/div[1]/div[2]/div[1]'
+                "/table/tbody/tr/td[1]/label/input",
+            )
+        )
+    )
+    if not checkbox.is_selected():
+        driver.execute_script("arguments[0].click();", checkbox)
+    if not checkbox.is_selected():
+        raise ValueError("Rate submitted, but the check box could not be ticked")
+    logging.info("Ticked the check box.")
+
+    click_xpath(
+        driver,
+        '//*[@id="kt_content"]/div/div/div[1]/div[1]/div[2]/button',
+        "Maker checker",
+    )
+    click_xpath(
+        driver,
+        '//*[@id="kt_body"]/div[6]/div/div/div/div[1]/div[2]/button[1]/span',
+        "Send for approval",
+    )
+    clock.sleep(5)
+
     logging.info(
-        "%s Gold Rate set to %s. No submit performed.",
+        "%s Gold Rate %s sent for approval. Check the portal for the result.",
         portal_name,
         gold_rate,
     )
@@ -477,8 +557,9 @@ def run_portals(gold_rate: int, status_callback=None, sections_to_run=None):
 # --------------------------------------------------
 
 if __name__ == "__main__":
-    # For standalone testing with a hardcoded rate.
+    # Standalone run. T24 is really submitted, so the rate must be given by hand:
+    # python portals.py <rate>
     # In production, run app.py instead.
-    TEST_RATE = 10000
-    logging.info("Running portals standalone with test rate: %s", TEST_RATE)
-    run_portals(TEST_RATE)
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        sys.exit("Usage: python portals.py <rate>   (this SUBMITS the rate to T24)")
+    run_portals(int(sys.argv[1]))

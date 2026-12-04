@@ -25,7 +25,7 @@ log = logging.getLogger("emailer")
 def load_email_config():
     """Load email settings from config.ini."""
     parser = configparser.ConfigParser(interpolation=None)
-    if not parser.read(CONFIG_FILE, encoding="utf-8"):
+    if not parser.read(CONFIG_FILE, encoding="utf-8-sig"):
         raise FileNotFoundError(f"Cannot find {CONFIG_FILE}")
 
     if not parser.has_section("email"):
@@ -81,26 +81,56 @@ def load_thread():
 
 
 def save_thread(thread: dict):
-    THREAD_FILE.write_text(json.dumps(thread, indent=2), encoding="utf-8")
+    """Write in one step, so an interrupted run never leaves a half-written file."""
+    temp = THREAD_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(thread, indent=2), encoding="utf-8")
+    temp.replace(THREAD_FILE)
 
 
-def find_in_sent(namespace, conversation_id: str):
-    """Return the newest sent email of this conversation, or None."""
-    items = namespace.GetDefaultFolder(SENT_FOLDER).Items
-    items.Sort("[SentOn]", True)  # newest first
-    item = items.GetFirst()
-    for _ in range(SEARCH_LIMIT):
-        if item is None:
-            break
-        if getattr(item, "ConversationID", None) == conversation_id:
-            return item
-        item = items.GetNext()
+def sent_folders(namespace):
+    """Sent Items of the default mailbox, then of any other mailbox in Outlook."""
+    default = namespace.GetDefaultFolder(SENT_FOLDER)
+    yield default
+    try:
+        for store in namespace.Stores:
+            try:
+                folder = store.GetDefaultFolder(SENT_FOLDER)
+                if folder.EntryID != default.EntryID:
+                    yield folder
+            except Exception:  # this mailbox has no Sent Items
+                continue
+    except Exception as exc:
+        log.warning("Could not check other mailboxes: %s", exc)
+
+
+def is_in_chain(item, thread: dict) -> bool:
+    try:
+        if thread.get("conversation_id"):
+            return item.ConversationID == thread["conversation_id"]
+        # Some mailboxes give no conversation ID: match the conversation subject.
+        return item.ConversationTopic == thread.get("conversation_topic")
+    except Exception:  # not every item in Sent Items is a normal email
+        return False
+
+
+def find_in_sent(namespace, thread: dict):
+    """Return the newest sent email of this chain, or None."""
+    for folder in sent_folders(namespace):
+        items = folder.Items
+        items.Sort("[SentOn]", True)  # newest first
+        item = items.GetFirst()
+        for _ in range(SEARCH_LIMIT):
+            if item is None:
+                break
+            if is_in_chain(item, thread):
+                return item
+            item = items.GetNext()
     return None
 
 
 def find_last_email(namespace, thread: dict):
     """The email to reply to: newest in Sent Items, else the one saved by EntryID."""
-    item = find_in_sent(namespace, thread["conversation_id"])
+    item = find_in_sent(namespace, thread)
     if item is None and thread.get("entry_id"):
         try:
             item = namespace.GetItemFromID(thread["entry_id"], thread["store_id"])
@@ -124,23 +154,39 @@ def add_to_reply(html: str, quoted: str) -> str:
 
 def start_thread(namespace, conversation_id: str, topic: str):
     """Save the new chain, then add the EntryID and StoreID of the sent email."""
-    if not conversation_id:
-        log.error("Outlook gave no conversation ID, so the chain cannot be continued.")
-        return
     thread = {"conversation_id": conversation_id, "conversation_topic": topic}
     save_thread(thread)  # saved at once, so a slow send never starts a second chain
+    log.info("Saved the new email chain to %s", THREAD_FILE)
 
-    for _ in range(30):  # the sent copy takes a moment to reach Sent Items
-        sent = find_in_sent(namespace, conversation_id)
-        if sent is not None:
-            thread.update(entry_id=sent.EntryID, store_id=sent.Parent.StoreID)
-            save_thread(thread)
-            return
-        time.sleep(1)
-    log.warning("Sent email not in Sent Items yet. It will be searched for next time.")
+    try:
+        for _ in range(30):  # the sent copy takes a moment to reach Sent Items
+            sent = find_in_sent(namespace, thread)
+            if sent is not None:
+                thread.update(entry_id=sent.EntryID, store_id=sent.Parent.StoreID)
+                save_thread(thread)
+                return
+            time.sleep(1)
+        log.warning("Sent email not in Sent Items yet. It will be searched for next time.")
+    except Exception as exc:  # the chain is already saved, so this is not fatal
+        log.warning("Could not read the sent email: %s", exc)
 
 
 def send_email(gold_rate: int):
+    """Send the email. Safe to call from a background thread."""
+    try:
+        import pythoncom
+    except ImportError:
+        raise ImportError("pywin32 is not installed. Run: pip install pywin32")
+
+    # Outlook automation must be initialised in every thread that uses it.
+    pythoncom.CoInitialize()
+    try:
+        _send_email(gold_rate)
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _send_email(gold_rate: int):
     """Send the gold rate email through Outlook, in one continuing chain.
 
     The first run creates a new email. Later runs reply to all on that chain.
@@ -215,8 +261,8 @@ def send_email(gold_rate: int):
 
     # Saving first gives the email its conversation details, which are gone after Send.
     mail.Save()
-    conversation_id = mail.ConversationID
-    topic = mail.ConversationTopic
+    conversation_id = getattr(mail, "ConversationID", "") or ""
+    topic = mail.ConversationTopic or mail.Subject
     mail.Send()
 
     if thread is None:

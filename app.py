@@ -134,38 +134,49 @@ def log_error(attempt):
         logging.warning("Could not write error_log.txt: %s", exc)
 
 
-GIVE_UP_SECONDS = 300  # keep waiting this long for each slow website
-RETRY_PAUSE = 10
+# Ads and trackers are not needed for the rate and make slow laptops struggle.
+BLOCKED_URLS = [
+    f"*{host}*"
+    for host in (
+        "googlesyndication.com",
+        "doubleclick.net",
+        "googleadservices.com",
+        "adservice.google.",
+        "googletagmanager.com",
+        "google-analytics.com",
+        "googletagservices.com",
+        "adtrafficquality.google",
+        "facebook.net",
+        "taboola.com",
+        "outbrain.com",
+        "amazon-adsystem.com",
+        "clarity.ms",
+        "onesignal.com",
+        "youtube.com",
+    )
+]
 
 
-def read_patiently(driver, url, reader):
-    """Open url and read the rate, waiting and trying again while the site is slow."""
-    deadline = time.time() + GIVE_UP_SECONDS
-    failures = 0
-    while True:
-        try:
-            if failures % 3 == 0:  # first try, then reload after every 3 failures
-                try:
-                    driver.get(url)
-                except TimeoutException:
-                    pass  # still loading: read what is there
-            return reader(driver)
-        # AttributeError and SiteError: the table is only partly loaded
-        except (WebDriverException, AttributeError, core.SiteError) as exc:
-            if "net::ERR_INTERNET_DISCONNECTED" in str(exc) or time.time() >= deadline:
-                raise
-            failures += 1
-            logging.warning("%s is slow, waiting (try %d): %s", url, failures, exc)
-            time.sleep(RETRY_PAUSE)
+def block_ads(driver):
+    try:
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": BLOCKED_URLS})
+    except WebDriverException as exc:
+        logging.warning("Could not block ads: %s", exc)
 
 
 def fetch_rates():
     """Read both sites sequentially and return (sarmaaya, pakbiz) as ints."""
     driver = start_browser()
+    block_ads(driver)
     driver.set_page_load_timeout(PAGE_WAIT)
     missing_proofs.clear()
     try:
-        sarmaaya = read_patiently(driver, core.URLS[0], core.read_sarmaaya)
+        try:
+            driver.get(core.URLS[0])
+        except TimeoutException:
+            pass
+        sarmaaya = core.read_sarmaaya(driver)
         proof_sarmaaya = try_capture_proof(
             driver,
             "//table[.//th[normalize-space()='Gold Rate'] "
@@ -174,7 +185,11 @@ def fetch_rates():
             "Sarmaaya",
         )
 
-        pakbiz = read_patiently(driver, core.URLS[1], core.read_pakbiz)
+        try:
+            driver.get(core.URLS[1])
+        except TimeoutException:
+            pass
+        pakbiz = core.read_pakbiz(driver)
         proof_pakbiz = try_capture_proof(
             driver,
             "//td[normalize-space()='24K']/ancestor::tr[1]",
