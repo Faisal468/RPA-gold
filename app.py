@@ -9,6 +9,8 @@ import logging
 import queue
 import re
 import threading
+import time
+import traceback
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from tkinter import messagebox
@@ -38,6 +40,24 @@ def load_settings():
     return parser.getint("settings", "difference_limit", fallback=5000)
 
 
+PAGE_WAIT = 90  # seconds allowed for a slow website to load
+SETTLE_SECONDS = 5  # pause before each screenshot attempt
+PROOF_ATTEMPTS = 4
+
+
+missing_proofs = []  # sites whose proof photo failed in the last fetch
+
+
+def try_capture_proof(driver, row_xpath, name):
+    """Like capture_proof, but a failure returns None so the rates are still shown."""
+    try:
+        return capture_proof(driver, row_xpath, name)
+    except (WebDriverException, SetupError, OSError) as exc:
+        logging.warning("No proof screenshot for %s: %s", name, exc)
+        missing_proofs.append(name)
+        return None
+
+
 def capture_proof(driver, row_xpath, name):
     """Screenshot the rate table (target row highlighted) and return it as a PIL image."""
     row = driver.find_element(By.XPATH, row_xpath)
@@ -47,7 +67,17 @@ def capture_proof(driver, row_xpath, name):
         row,
     )
     table = row.find_element(By.XPATH, "./ancestor::table[1]")
-    png = table.screenshot_as_png
+    for attempt in range(1, PROOF_ATTEMPTS + 1):
+        time.sleep(SETTLE_SECONDS)  # let a slow page finish drawing
+        try:
+            png = table.screenshot_as_png
+            break
+        except TimeoutException:
+            logging.warning(
+                "%s screenshot timed out (attempt %d/%d)", name, attempt, PROOF_ATTEMPTS
+            )
+            if attempt == PROOF_ATTEMPTS:
+                raise
     if not png:
         raise SetupError(f"Could not capture the proof screenshot for {name}")
     return Image.open(io.BytesIO(png)).convert("RGB")
@@ -94,17 +124,49 @@ def start_browser():
         return webdriver.Chrome(service=service, options=options)
 
 
+def log_error(attempt):
+    """Add the full error, with the line that failed, to error_log.txt."""
+    try:
+        with open(BASE / "error_log.txt", "a", encoding="utf-8") as f:
+            f.write(f"--- {datetime.now():%d %b %Y %H:%M:%S}, attempt {attempt}\n")
+            f.write(traceback.format_exc() + "\n")
+    except OSError as exc:
+        logging.warning("Could not write error_log.txt: %s", exc)
+
+
+GIVE_UP_SECONDS = 300  # keep waiting this long for each slow website
+RETRY_PAUSE = 10
+
+
+def read_patiently(driver, url, reader):
+    """Open url and read the rate, waiting and trying again while the site is slow."""
+    deadline = time.time() + GIVE_UP_SECONDS
+    failures = 0
+    while True:
+        try:
+            if failures % 3 == 0:  # first try, then reload after every 3 failures
+                try:
+                    driver.get(url)
+                except TimeoutException:
+                    pass  # still loading: read what is there
+            return reader(driver)
+        # AttributeError and SiteError: the table is only partly loaded
+        except (WebDriverException, AttributeError, core.SiteError) as exc:
+            if "net::ERR_INTERNET_DISCONNECTED" in str(exc) or time.time() >= deadline:
+                raise
+            failures += 1
+            logging.warning("%s is slow, waiting (try %d): %s", url, failures, exc)
+            time.sleep(RETRY_PAUSE)
+
+
 def fetch_rates():
     """Read both sites sequentially and return (sarmaaya, pakbiz) as ints."""
     driver = start_browser()
-    driver.set_page_load_timeout(60)
+    driver.set_page_load_timeout(PAGE_WAIT)
+    missing_proofs.clear()
     try:
-        try:
-            driver.get(core.URLS[0])
-        except TimeoutException:
-            pass
-        sarmaaya = core.read_sarmaaya(driver)
-        proof_sarmaaya = capture_proof(
+        sarmaaya = read_patiently(driver, core.URLS[0], core.read_sarmaaya)
+        proof_sarmaaya = try_capture_proof(
             driver,
             "//table[.//th[normalize-space()='Gold Rate'] "
             "and .//th[normalize-space()='24K Gold']]"
@@ -112,17 +174,17 @@ def fetch_rates():
             "Sarmaaya",
         )
 
-        try:
-            driver.get(core.URLS[1])
-        except TimeoutException:
-            pass
-        pakbiz = core.read_pakbiz(driver)
-        proof_pakbiz = capture_proof(
+        pakbiz = read_patiently(driver, core.URLS[1], core.read_pakbiz)
+        proof_pakbiz = try_capture_proof(
             driver,
             "//td[normalize-space()='24K']/ancestor::tr[1]",
             "PakBiz",
         )
-        save_combined_proof([proof_sarmaaya, proof_pakbiz])
+        images = [i for i in (proof_sarmaaya, proof_pakbiz) if i is not None]
+        if len(images) == 2:
+            save_combined_proof(images)
+        elif images:  # separate name, so an earlier complete proof is not replaced
+            save_combined_proof(images, "Gold Rate Proof (incomplete).png")
     finally:
         driver.quit()
     return int(sarmaaya.replace(",", "")), int(pakbiz.replace(",", ""))
@@ -530,7 +592,7 @@ class App(ctk.CTk):
         bar.pack(pady=(110, 14))
         bar.start()
         ctk.CTkLabel(
-            f, text="This can take up to a minute.", font=(FONT, 12), text_color="#888"
+            f, text="This can take a few minutes if a website is slow.", font=(FONT, 12), text_color="#888"
         ).pack()
         threading.Thread(target=self.worker, daemon=True).start()
         self.after(300, self.poll)
@@ -542,6 +604,7 @@ class App(ctk.CTk):
                 return
             except Exception as exc:
                 text = str(exc) or repr(exc)
+                log_error(attempt)
                 if attempt == 2:
                     if any(
                         k in text
@@ -573,6 +636,12 @@ class App(ctk.CTk):
                     f"{exc}\n\nIt will be saved when you click Submit.",
                 )
             self.show_rates(*data)
+            if missing_proofs:
+                messagebox.showwarning(
+                    "Proof photo missing",
+                    "The rates are fine, but the proof photo could not be taken for: "
+                    f"{', '.join(missing_proofs)}.\n\nPlease take it yourself.",
+                )
             alerts = same_rate_alerts(*data)
             if alerts:
                 self.after(300, lambda: self.show_temporary_alert("\n\n".join(alerts)))

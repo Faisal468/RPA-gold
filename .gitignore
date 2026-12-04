@@ -18,3 +18,4 @@ email_thread.json
 
 # Excel temporary lock files
 ~$*
+error_log.txt

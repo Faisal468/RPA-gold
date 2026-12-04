@@ -264,7 +264,7 @@ def read_sarmaaya(driver):
         "//table[.//th[normalize-space()='Gold Rate'] "
         "and .//th[normalize-space()='24K Gold']]"
     )
-    table = WebDriverWait(driver, 30).until(
+    table = WebDriverWait(driver, 90).until(
         lambda d: d.find_element(By.XPATH, table_xpath)
     )
     headers = table.find_elements(By.XPATH, ".//th")
@@ -288,7 +288,7 @@ def read_sarmaaya(driver):
 
 
 def read_pakbiz(driver):
-    text = WebDriverWait(driver, 30).until(
+    text = WebDriverWait(driver, 90).until(
         lambda d: page_text(d) if re.search(r"24K", page_text(d)) else None
     )
     return re.search(r"24K\s+Rs\.?\s*[\d,]+\s+Rs\.?\s*([\d,]+)", text).group(1)
