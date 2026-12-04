@@ -1,10 +1,23 @@
 import configparser
+import json
 import logging
+import re
+import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+# When packed as an exe, config.ini and the thread file sit next to the exe.
+BASE_DIR = (
+    Path(sys.executable).parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
 CONFIG_FILE = BASE_DIR / "config.ini"
+# Remembers the email chain. Delete this file to start a new chain.
+THREAD_FILE = BASE_DIR / "email_thread.json"
+SENT_FOLDER = 5  # olFolderSentMail
+SEARCH_LIMIT = 1000  # newest sent items checked for the chain
 
 log = logging.getLogger("emailer")
 
@@ -60,8 +73,78 @@ def _parse_addresses(raw: str) -> list[str]:
     return [addr.strip() for addr in raw.replace(";", ",").split(",") if addr.strip()]
 
 
+def load_thread():
+    """Return the saved email chain details, or None if no chain was started."""
+    if not THREAD_FILE.is_file():
+        return None
+    return json.loads(THREAD_FILE.read_text(encoding="utf-8"))
+
+
+def save_thread(thread: dict):
+    THREAD_FILE.write_text(json.dumps(thread, indent=2), encoding="utf-8")
+
+
+def find_in_sent(namespace, conversation_id: str):
+    """Return the newest sent email of this conversation, or None."""
+    items = namespace.GetDefaultFolder(SENT_FOLDER).Items
+    items.Sort("[SentOn]", True)  # newest first
+    item = items.GetFirst()
+    for _ in range(SEARCH_LIMIT):
+        if item is None:
+            break
+        if getattr(item, "ConversationID", None) == conversation_id:
+            return item
+        item = items.GetNext()
+    return None
+
+
+def find_last_email(namespace, thread: dict):
+    """The email to reply to: newest in Sent Items, else the one saved by EntryID."""
+    item = find_in_sent(namespace, thread["conversation_id"])
+    if item is None and thread.get("entry_id"):
+        try:
+            item = namespace.GetItemFromID(thread["entry_id"], thread["store_id"])
+        except Exception as exc:  # pywin32 raises com_error: moved or deleted
+            log.warning("Saved email could not be opened: %s", exc)
+    if item is None:
+        raise ValueError(
+            "The earlier Gold Rate email was not found in Outlook, so nothing was sent. "
+            f"Restore it to Sent Items, or delete {THREAD_FILE.name} to start a new chain."
+        )
+    return item
+
+
+def add_to_reply(html: str, quoted: str) -> str:
+    """Put today's message above the earlier emails of the chain."""
+    message = re.search(r"<body[^>]*>(.*)</body>", html, re.S | re.I).group(1)
+    body_tag = re.search(r"<body[^>]*>", quoted, re.I)
+    at = body_tag.end() if body_tag else 0
+    return quoted[:at] + message + quoted[at:]
+
+
+def start_thread(namespace, conversation_id: str, topic: str):
+    """Save the new chain, then add the EntryID and StoreID of the sent email."""
+    if not conversation_id:
+        log.error("Outlook gave no conversation ID, so the chain cannot be continued.")
+        return
+    thread = {"conversation_id": conversation_id, "conversation_topic": topic}
+    save_thread(thread)  # saved at once, so a slow send never starts a second chain
+
+    for _ in range(30):  # the sent copy takes a moment to reach Sent Items
+        sent = find_in_sent(namespace, conversation_id)
+        if sent is not None:
+            thread.update(entry_id=sent.EntryID, store_id=sent.Parent.StoreID)
+            save_thread(thread)
+            return
+        time.sleep(1)
+    log.warning("Sent email not in Sent Items yet. It will be searched for next time.")
+
+
 def send_email(gold_rate: int):
-    """Launch Outlook and send the gold rate email."""
+    """Send the gold rate email through Outlook, in one continuing chain.
+
+    The first run creates a new email. Later runs reply to all on that chain.
+    """
 
     try:
         import win32com.client
@@ -87,7 +170,17 @@ def send_email(gold_rate: int):
     log.info("Launching Outlook...")
 
     outlook = win32com.client.Dispatch("Outlook.Application")
-    mail = outlook.CreateItem(0)  # 0 = olMailItem
+    namespace = outlook.GetNamespace("MAPI")
+    thread = load_thread()
+
+    if thread is None:
+        mail = outlook.CreateItem(0)  # 0 = olMailItem
+        mail.Subject = subject
+    else:
+        mail = find_last_email(namespace, thread).ReplyAll()
+        # config.ini stays in charge of who receives the email.
+        while mail.Recipients.Count:
+            mail.Recipients.Remove(1)
 
     # Add TO recipients one by one.
     for addr in to_addresses:
@@ -113,9 +206,21 @@ def send_email(gold_rate: int):
             "Make sure Outlook is open, signed in, and the addresses are correct."
         )
 
-    mail.Subject = subject
-    mail.HTMLBody = html_body
+    if thread is None:
+        mail.HTMLBody = html_body
+    else:
+        # The subject is left as it is: changing it would start a new conversation.
+        mail.HTMLBody = add_to_reply(html_body, mail.HTMLBody)
+        subject = mail.Subject
+
+    # Saving first gives the email its conversation details, which are gone after Send.
+    mail.Save()
+    conversation_id = mail.ConversationID
+    topic = mail.ConversationTopic
     mail.Send()
+
+    if thread is None:
+        start_thread(namespace, conversation_id, topic)
 
     log.info(
         "Email sent successfully. To: %s | Subject: %s",
