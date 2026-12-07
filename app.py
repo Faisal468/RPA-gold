@@ -8,11 +8,12 @@ import io
 import logging
 import queue
 import re
+import sys
 import threading
 import time
-import traceback
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from logging.handlers import RotatingFileHandler
 from tkinter import messagebox
 
 import customtkinter as ctk
@@ -51,7 +52,10 @@ missing_proofs = []  # sites whose proof photo failed in the last fetch
 def try_capture_proof(driver, row_xpath, name):
     """Like capture_proof, but a failure returns None so the rates are still shown."""
     try:
-        return capture_proof(driver, row_xpath, name)
+        logging.info("%s: taking the proof screenshot", name)
+        image = capture_proof(driver, row_xpath, name)
+        logging.info("%s: proof screenshot taken", name)
+        return image
     except (WebDriverException, SetupError, OSError) as exc:
         logging.warning("No proof screenshot for %s: %s", name, exc)
         missing_proofs.append(name)
@@ -99,39 +103,47 @@ def save_combined_proof(images, filename="Gold Rate Proof.png"):
 
 
 def start_browser():
-    """Hidden browser. Edge first, bundled Chrome as fallback."""
-    common = ["--headless=new", "--window-size=1400,1000"]
-    try:
-        options = webdriver.EdgeOptions()
-        options.page_load_strategy = "eager"
-        for arg in common:
-            options.add_argument(arg)
-        service = webdriver.EdgeService()
-        service.creation_flags = 0x08000000
-        return webdriver.Edge(service=service, options=options)
-    except WebDriverException:
-        options = webdriver.ChromeOptions()
-        options.binary_location = str(BASE / "browser" / "chrome-win64" / "chrome.exe")
-        options.page_load_strategy = "eager"
-        for arg in common:
-            options.add_argument(arg)
-        service = Service(
-            executable_path=str(
-                BASE / "browser" / "chromedriver-win64" / "chromedriver.exe"
-            )
+    """Visible Chrome from the browser folder."""
+    found = []
+    for folder, exe in (
+        ("chrome-win64", "chrome.exe"),
+        ("chromedriver-win64", "chromedriver.exe"),
+    ):
+        base = BASE / "browser" / folder
+        # Unzipping often nests the folder twice, so accept both layouts.
+        for file in (base / exe, base / folder / exe):
+            if file.is_file():
+                found.append(file)
+                break
+        else:
+            raise SetupError(f"Browser file not found: {base / exe}")
+    chrome, driver_exe = found
+
+    options = webdriver.ChromeOptions()
+    options.binary_location = str(chrome)
+    options.page_load_strategy = "eager"
+    options.add_argument("--start-maximized")
+    options.add_experimental_option("detach", True)  # stays open after the app closes
+    service = Service(executable_path=str(driver_exe))
+    service.creation_flags = 0x08000000  # no extra console window for the driver
+    return webdriver.Chrome(service=service, options=options)
+
+
+def setup_log():
+    """Write every step and error to app.log, next to the app."""
+    handlers = [
+        RotatingFileHandler(
+            BASE / "app.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"
         )
-        service.creation_flags = 0x08000000
-        return webdriver.Chrome(service=service, options=options)
-
-
-def log_error(attempt):
-    """Add the full error, with the line that failed, to error_log.txt."""
-    try:
-        with open(BASE / "error_log.txt", "a", encoding="utf-8") as f:
-            f.write(f"--- {datetime.now():%d %b %Y %H:%M:%S}, attempt {attempt}\n")
-            f.write(traceback.format_exc() + "\n")
-    except OSError as exc:
-        logging.warning("Could not write error_log.txt: %s", exc)
+    ]
+    if sys.stderr:  # there is no console in the windowed exe
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
+        force=True,
+    )
 
 
 # Ads and trackers are not needed for the rate and make slow laptops struggle.
@@ -165,18 +177,58 @@ def block_ads(driver):
         logging.warning("Could not block ads: %s", exc)
 
 
-def fetch_rates():
-    """Read both sites sequentially and return (sarmaaya, pakbiz) as ints."""
+open_browsers = []  # kept referenced so the windows stay open
+
+
+def open_source_browser():
+    """One separate browser window for one source."""
+    logging.info("Starting Chrome")
     driver = start_browser()
+    logging.info("Chrome started")
+    open_browsers.append(driver)
     block_ads(driver)
     driver.set_page_load_timeout(PAGE_WAIT)
-    missing_proofs.clear()
+    return driver
+
+
+LOADING_LIMIT = 480  # seconds before the loading screen gives up
+EMAIL_LIMIT = 120  # seconds before warning that Outlook is not responding
+
+
+class SiteUnreachable(Exception):
+    """A rate website could not be opened or never showed its rate."""
+
+
+def open_and_read(driver, name, url, reader):
+    """Open one website and read its rate, with a clear message if that fails."""
     try:
+        logging.info("%s: opening %s", name, url)
         try:
-            driver.get(core.URLS[0])
+            driver.get(url)
         except TimeoutException:
-            pass
-        sarmaaya = core.read_sarmaaya(driver)
+            logging.warning("%s: page is slow, reading what has loaded", name)
+        logging.info("%s: waiting for the rate", name)
+        rate = reader(driver)
+        logging.info("%s: rate read: %s", name, rate)
+        return rate
+    # AttributeError: the page loaded without the expected rate
+    except (WebDriverException, AttributeError, core.SiteError) as exc:
+        raise SiteUnreachable(
+            f"{name} website is not reachable or did not show the rate.\n{url}\n\n"
+            "Check your internet and that the website opens, then click Retry."
+        ) from exc
+
+
+def fetch_rates():
+    """Read each site in its own browser and return (sarmaaya, pakbiz) as ints.
+
+    The two windows are left open for the user to close.
+    """
+    missing_proofs.clear()
+    first_new = len(open_browsers)
+    try:
+        driver = open_source_browser()
+        sarmaaya = open_and_read(driver, "Sarmaaya", core.URLS[0], core.read_sarmaaya)
         proof_sarmaaya = try_capture_proof(
             driver,
             "//table[.//th[normalize-space()='Gold Rate'] "
@@ -185,11 +237,8 @@ def fetch_rates():
             "Sarmaaya",
         )
 
-        try:
-            driver.get(core.URLS[1])
-        except TimeoutException:
-            pass
-        pakbiz = core.read_pakbiz(driver)
+        driver = open_source_browser()
+        pakbiz = open_and_read(driver, "PakBiz", core.URLS[1], core.read_pakbiz)
         proof_pakbiz = try_capture_proof(
             driver,
             "//td[normalize-space()='24K']/ancestor::tr[1]",
@@ -200,8 +249,15 @@ def fetch_rates():
             save_combined_proof(images)
         elif images:  # separate name, so an earlier complete proof is not replaced
             save_combined_proof(images, "Gold Rate Proof (incomplete).png")
-    finally:
-        driver.quit()
+    except Exception:
+        # Close the windows of a failed attempt, so retries do not pile them up.
+        for failed in open_browsers[first_new:]:
+            try:
+                failed.quit()
+            except Exception:
+                pass
+        del open_browsers[first_new:]
+        raise
     return int(sarmaaya.replace(",", "")), int(pakbiz.replace(",", ""))
 
 
@@ -488,6 +544,21 @@ class StatusWindow(ctk.CTkToplevel):
                     text=f"{ok} succeeded · {fails} failed", text_color=RED
                 )
                 self._retry_btn.configure(state="normal")
+                self.after(200, self._show_failures)
+
+    def _show_failures(self):
+        details = "\n\n".join(
+            f"{name}: {v['error']}"
+            for name, v in self._statuses.items()
+            if v["status"] == "failed"
+        )
+        if details:
+            messagebox.showerror(
+                "Portal submission failed",
+                f"{details}\n\nCheck the portal before using Retry Failed, "
+                "so the rate is not submitted twice.",
+                parent=self,
+            )
 
     # ── Background automation ────────────────────────────────────
 
@@ -516,9 +587,17 @@ class StatusWindow(ctk.CTkToplevel):
                     sections_to_run=sections_to_run,
                 )
             except Exception as exc:
-                logging.error("Portal automation error: %s", exc)
+                logging.exception("Portal automation error: %s", exc)
+                reason = (str(exc) or repr(exc)).splitlines()[0]
+                self.after(0, self._fail_unfinished, reason)
 
         threading.Thread(target=worker, daemon=False).start()
+
+    def _fail_unfinished(self, reason):
+        """The portal run stopped early: mark every unfinished portal as failed."""
+        for name, v in list(self._statuses.items()):
+            if v["status"] in ("pending", "processing"):
+                self._apply_status(name, "failed", reason)
 
     def _retry_failed(self):
         """Re-run only the portals that failed."""
@@ -609,17 +688,30 @@ class App(ctk.CTk):
         ctk.CTkLabel(
             f, text="This can take a few minutes if a website is slow.", font=(FONT, 12), text_color="#888"
         ).pack()
-        threading.Thread(target=self.worker, daemon=True).start()
+        self.results = queue.Queue()  # a late answer from an old try is ignored
+        self.deadline = time.time() + LOADING_LIMIT
+        threading.Thread(target=self.worker, args=(self.results,), daemon=True).start()
         self.after(300, self.poll)
 
-    def worker(self):
+    def worker(self, results):
         for attempt in (1, 2):
             try:
-                self.results.put(("ok", fetch_rates()))
+                rates = fetch_rates()
+                logging.info(
+                    "RESULT rates: SUCCESS. Sarmaaya %s, PakBiz %s. Missing proof: %s",
+                    rates[0],
+                    rates[1],
+                    ", ".join(missing_proofs) or "none",
+                )
+                results.put(("ok", rates))
                 return
             except Exception as exc:
                 text = str(exc) or repr(exc)
-                log_error(attempt)
+                logging.exception("Fetching rates failed (attempt %d)", attempt)
+                if isinstance(exc, SiteUnreachable):  # tell the user straight away
+                    logging.error("RESULT rates: FAILED. %s", text.splitlines()[0])
+                    results.put(("error", text))
+                    return
                 if attempt == 2:
                     if any(
                         k in text
@@ -634,18 +726,27 @@ class App(ctk.CTk):
                         text = "No internet connection. Please check your internet and click Retry."
                     else:
                         text = text.splitlines()[0]
-                    self.results.put(("error", text))
+                    logging.error("RESULT rates: FAILED. %s", text)
+                    results.put(("error", text))
 
     def poll(self):
         try:
             kind, data = self.results.get_nowait()
         except queue.Empty:
-            self.after(300, self.poll)
-            return
+            if time.time() < self.deadline:
+                self.after(300, self.poll)
+                return
+            logging.error("RESULT rates: FAILED. No answer within the time limit")
+            kind, data = "error", (
+                "Getting the rates is taking too long. Chrome or a website is not "
+                "responding.\n\nClose any Chrome windows opened by this app, then "
+                "click Retry. Details are in app.log."
+            )
         if kind == "ok":
             try:
                 core.log_to_excel(str(data[0]), str(data[1]))
-            except SetupError as exc:
+            except Exception as exc:
+                logging.exception("RESULT Excel: FAILED after fetching rates")
                 messagebox.showwarning(
                     "Not saved yet",
                     f"{exc}\n\nIt will be saved when you click Submit.",
@@ -779,9 +880,19 @@ class App(ctk.CTk):
                     "Submitted by": self.user,
                 },
             )
-        except SetupError as exc:
-            messagebox.showerror("Could not save", str(exc))
+        except Exception as exc:
+            logging.exception("RESULT Excel: FAILED. %s", exc)
+            messagebox.showerror(
+                "Could not save",
+                f"The Excel log could not be saved, so nothing was submitted.\n\n{exc}",
+            )
             return
+        logging.info(
+            "RESULT Excel: SUCCESS. Submitted rate %s (manual: %s) by %s",
+            final,
+            manual,
+            self.user,
+        )
 
         # Open the status window (keeps the main window alive underneath it)
         self._open_status_window(final)
@@ -810,7 +921,7 @@ class App(ctk.CTk):
         StatusWindow(self, gold_rate, portal_names)
 
     def _launch_email(self, gold_rate: int):
-        """Send the daily email in a background thread (unchanged behaviour)."""
+        """Send the daily email in a background thread and report any problem."""
 
         def run_email():
             try:
@@ -818,9 +929,30 @@ class App(ctk.CTk):
 
                 send_email(gold_rate)
             except Exception as exc:
-                logging.error("Email failed: %s", exc)
+                logging.exception("Email failed: %s", exc)
+                reason = str(exc)
+                self.after(0, lambda: self._email_problem(reason))
 
-        threading.Thread(target=run_email, daemon=False).start()
+        thread = threading.Thread(target=run_email, daemon=False)
+        thread.start()
+        self.after(EMAIL_LIMIT * 1000, lambda: self._check_email(thread))
+
+    def _email_problem(self, reason):
+        messagebox.showerror(
+            "Email NOT sent",
+            f"The gold rate email was not sent.\n\nReason: {reason}\n\n"
+            "Check that classic Outlook is open and signed in, "
+            "then send today's email yourself.",
+        )
+
+    def _check_email(self, thread):
+        if thread.is_alive():
+            logging.error("Email: Outlook has not responded")
+            messagebox.showwarning(
+                "Email not confirmed",
+                "Outlook is not responding, so the email may not be sent.\n\n"
+                "Open Outlook, answer any sign-in window and check Sent Items.",
+            )
 
 
 # --------------------------------------------------
@@ -840,6 +972,8 @@ def self_test():
 
 
 def main():
+    setup_log()
+    logging.info("App started from %s", BASE)
     import sys
 
     if "--test" in sys.argv:

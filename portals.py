@@ -166,7 +166,10 @@ def click_xpath(driver, xpath, description):
     """Wait for an element to become clickable and click it."""
 
     wait = WebDriverWait(driver, WAIT_TIME)
-    wait.until(EC.element_to_be_clickable((By.XPATH, xpath))).click()
+    wait.until(
+        EC.element_to_be_clickable((By.XPATH, xpath)),
+        f"Could not find: {description}",
+    ).click()
     logging.info("Clicked: %s", description)
 
 
@@ -174,7 +177,10 @@ def enter_input_value(driver, xpath, value, description):
     """Replace an input's value without submitting its form."""
 
     wait = WebDriverWait(driver, WAIT_TIME)
-    field = wait.until(EC.element_to_be_clickable((By.XPATH, xpath)))
+    field = wait.until(
+        EC.element_to_be_clickable((By.XPATH, xpath)),
+        f"Could not find: {description}",
+    )
     field.click()
     field.send_keys(Keys.CONTROL, "a")
     field.send_keys(str(value))
@@ -479,7 +485,10 @@ def run_portals(gold_rate: int, status_callback=None, sections_to_run=None):
             try:
                 login_to_portal(driver, settings)
             except Exception as exc:
-                error_msg = f"Login failed: {str(exc).splitlines()[0]}"
+                if isinstance(exc, TimeoutException):
+                    error_msg = "Login page did not load or its fields were not found."
+                else:
+                    error_msg = f"Login failed: {str(exc).splitlines()[0]}"
                 logging.error(
                     "Login failed for %s: %s — skipping portal.", portal_name, exc
                 )
@@ -503,8 +512,11 @@ def run_portals(gold_rate: int, status_callback=None, sections_to_run=None):
                 notify(portal_name, "success")
                 logging.info("Finished configured workflow for %s.", portal_name)
 
-            except TimeoutException:
-                error_msg = "Timed out waiting for a page element."
+            except TimeoutException as exc:
+                error_msg = (
+                    f"{exc.msg or 'A page element did not appear.'} "
+                    "Check that the login worked."
+                )
                 logging.error(
                     "%s timed out waiting for a page element — skipping portal.",
                     portal_name,
