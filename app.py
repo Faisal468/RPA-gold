@@ -22,7 +22,12 @@ from PIL import Image
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
-from selenium.common.exceptions import TimeoutException, WebDriverException
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
 
 import main as core
 from main import BASE, LOG_FILE, LOG_SHEET, SetupError
@@ -42,7 +47,7 @@ def load_settings():
 
 
 PAGE_WAIT = 90  # seconds allowed for a slow website to load
-SETTLE_SECONDS = 5  # pause before each screenshot attempt
+SETTLE_SECONDS = 5  # pause before a screenshot is tried again
 PROOF_ATTEMPTS = 4
 
 
@@ -72,7 +77,7 @@ def capture_proof(driver, row_xpath, name):
     )
     table = row.find_element(By.XPATH, "./ancestor::table[1]")
     for attempt in range(1, PROOF_ATTEMPTS + 1):
-        time.sleep(SETTLE_SECONDS)  # let a slow page finish drawing
+        time.sleep(1 if attempt == 1 else SETTLE_SECONDS)  # let the page draw
         try:
             png = table.screenshot_as_png
             break
@@ -121,9 +126,10 @@ def start_browser():
 
     options = webdriver.ChromeOptions()
     options.binary_location = str(chrome)
-    options.page_load_strategy = "eager"
+    options.page_load_strategy = "eager"  # do not wait for images and ads
     options.add_argument("--start-maximized")
-    options.add_experimental_option("detach", True)  # stays open after the app closes
+    options.add_argument("--force-prefers-reduced-motion")
+    options.add_argument("--autoplay-policy=user-gesture-required")
     service = Service(executable_path=str(driver_exe))
     service.creation_flags = 0x08000000  # no extra console window for the driver
     return webdriver.Chrome(service=service, options=options)
@@ -169,26 +175,18 @@ BLOCKED_URLS = [
 ]
 
 
+VIDEO_URLS = ["*.mp4*", "*.webm*", "*.m3u8*", "*vimeo.com*", "*lottie*"]
+
+
 def block_ads(driver):
+    """Block ads, trackers and videos."""
     try:
         driver.execute_cdp_cmd("Network.enable", {})
-        driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": BLOCKED_URLS})
+        driver.execute_cdp_cmd(
+            "Network.setBlockedURLs", {"urls": BLOCKED_URLS + VIDEO_URLS}
+        )
     except WebDriverException as exc:
         logging.warning("Could not block ads: %s", exc)
-
-
-open_browsers = []  # kept referenced so the windows stay open
-
-
-def open_source_browser():
-    """One separate browser window for one source."""
-    logging.info("Starting Chrome")
-    driver = start_browser()
-    logging.info("Chrome started")
-    open_browsers.append(driver)
-    block_ads(driver)
-    driver.set_page_load_timeout(PAGE_WAIT)
-    return driver
 
 
 LOADING_LIMIT = 480  # seconds before the loading screen gives up
@@ -199,18 +197,46 @@ class SiteUnreachable(Exception):
     """A rate website could not be opened or never showed its rate."""
 
 
+RATE_WAITS = (45, 90)  # seconds for the rate to appear: first load, then a reload
+
+
+def read_when_ready(driver, reader, seconds):
+    """Try to read until the rate appears, as the page may be only partly loaded."""
+    deadline = time.time() + seconds
+    while True:
+        try:
+            return reader(driver, seconds)
+        # not there yet: missing row, half-filled table or redrawn element
+        except (
+            NoSuchElementException,
+            StaleElementReferenceException,
+            AttributeError,
+            core.SiteError,
+        ):
+            if time.time() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
 def open_and_read(driver, name, url, reader):
     """Open one website and read its rate, with a clear message if that fails."""
     try:
-        logging.info("%s: opening %s", name, url)
-        try:
-            driver.get(url)
-        except TimeoutException:
-            logging.warning("%s: page is slow, reading what has loaded", name)
-        logging.info("%s: waiting for the rate", name)
-        rate = reader(driver)
-        logging.info("%s: rate read: %s", name, rate)
-        return rate
+        for seconds in RATE_WAITS:
+            logging.info("%s: opening %s", name, url)
+            try:
+                try:
+                    driver.get(url)
+                except TimeoutException:
+                    logging.warning("%s: page is slow, reading what has loaded", name)
+                logging.info("%s: waiting for the rate", name)
+                rate = read_when_ready(driver, reader, seconds)
+            except WebDriverException as exc:  # connection error or no rate in time
+                if seconds == RATE_WAITS[-1]:
+                    raise
+                logging.warning("%s: failed, loading again: %s", name, exc.msg)
+                continue
+            logging.info("%s: rate read: %s", name, rate)
+            return rate
     # AttributeError: the page loaded without the expected rate
     except (WebDriverException, AttributeError, core.SiteError) as exc:
         raise SiteUnreachable(
@@ -219,15 +245,27 @@ def open_and_read(driver, name, url, reader):
         ) from exc
 
 
-def fetch_rates():
-    """Read each site in its own browser and return (sarmaaya, pakbiz) as ints.
+def close_browser(driver):
+    try:
+        driver.quit()
+        logging.info("Chrome closed")
+    except Exception as exc:
+        logging.warning("Chrome did not close cleanly: %s", exc)
 
-    The two windows are left open for the user to close.
+
+def fetch_rates():
+    """Read both websites one after the other in a single tab, then close Chrome.
+
+    Opening the second website replaces the first, which keeps memory use low.
     """
     missing_proofs.clear()
-    first_new = len(open_browsers)
+    logging.info("Starting Chrome")
+    driver = start_browser()
+    logging.info("Chrome started")
     try:
-        driver = open_source_browser()
+        block_ads(driver)
+        driver.set_page_load_timeout(PAGE_WAIT)
+
         sarmaaya = open_and_read(driver, "Sarmaaya", core.URLS[0], core.read_sarmaaya)
         proof_sarmaaya = try_capture_proof(
             driver,
@@ -237,27 +275,21 @@ def fetch_rates():
             "Sarmaaya",
         )
 
-        driver = open_source_browser()
         pakbiz = open_and_read(driver, "PakBiz", core.URLS[1], core.read_pakbiz)
         proof_pakbiz = try_capture_proof(
             driver,
             "//td[normalize-space()='24K']/ancestor::tr[1]",
             "PakBiz",
         )
-        images = [i for i in (proof_sarmaaya, proof_pakbiz) if i is not None]
-        if len(images) == 2:
-            save_combined_proof(images)
-        elif images:  # separate name, so an earlier complete proof is not replaced
-            save_combined_proof(images, "Gold Rate Proof (incomplete).png")
-    except Exception:
-        # Close the windows of a failed attempt, so retries do not pile them up.
-        for failed in open_browsers[first_new:]:
-            try:
-                failed.quit()
-            except Exception:
-                pass
-        del open_browsers[first_new:]
-        raise
+    finally:
+        # Close in the background, so the rates are shown without waiting for it.
+        threading.Thread(target=close_browser, args=(driver,)).start()
+
+    images = [i for i in (proof_sarmaaya, proof_pakbiz) if i is not None]
+    if len(images) == 2:
+        save_combined_proof(images)
+    elif images:  # separate name, so an earlier complete proof is not replaced
+        save_combined_proof(images, "Gold Rate Proof (incomplete).png")
     return int(sarmaaya.replace(",", "")), int(pakbiz.replace(",", ""))
 
 
@@ -739,7 +771,7 @@ class App(ctk.CTk):
             logging.error("RESULT rates: FAILED. No answer within the time limit")
             kind, data = "error", (
                 "Getting the rates is taking too long. Chrome or a website is not "
-                "responding.\n\nClose any Chrome windows opened by this app, then "
+                "responding.\n\nClose the Chrome window opened by this app, then "
                 "click Retry. Details are in app.log."
             )
         if kind == "ok":

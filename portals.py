@@ -21,8 +21,22 @@ from selenium.webdriver.support.ui import WebDriverWait
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.ini"
 
-CHROME_EXE = BASE_DIR / "Browser" / "chrome-win64" / "chrome.exe"
-CHROMEDRIVER_EXE = BASE_DIR / "Browser" / "chromedriver-win64" / "chromedriver.exe"
+
+
+def find_browser_file(folder, exe):
+    """Look next to the exe first, then beside the code (_internal in the exe).
+
+    Unzipping often nests the folder twice, so both layouts are accepted.
+    """
+    roots = [BASE_DIR]
+    if getattr(sys, "frozen", False):
+        roots.insert(0, Path(sys.executable).parent)
+    for root in roots:
+        base = root / "Browser" / folder
+        for file in (base / exe, base / folder / exe):
+            if file.is_file():
+                return file
+    return roots[0] / "Browser" / folder / exe  # reported as not found
 
 LOG_DIR = BASE_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -102,15 +116,18 @@ def load_config():
 def create_browser():
     """Start Chrome using the bundled browser and driver."""
 
-    if not CHROME_EXE.is_file():
-        raise FileNotFoundError(f"Chrome executable not found: {CHROME_EXE}")
-    if not CHROMEDRIVER_EXE.is_file():
-        raise FileNotFoundError(f"ChromeDriver not found: {CHROMEDRIVER_EXE}")
+    chrome_exe = find_browser_file("chrome-win64", "chrome.exe")
+    driver_exe = find_browser_file("chromedriver-win64", "chromedriver.exe")
+
+    if not chrome_exe.is_file():
+        raise FileNotFoundError(f"Chrome executable not found: {chrome_exe}")
+    if not driver_exe.is_file():
+        raise FileNotFoundError(f"ChromeDriver not found: {driver_exe}")
 
     options = webdriver.ChromeOptions()
-    options.binary_location = str(CHROME_EXE)
+    options.binary_location = str(chrome_exe)
 
-    service = Service(executable_path=str(CHROMEDRIVER_EXE))
+    service = Service(executable_path=str(driver_exe))
     driver = webdriver.Chrome(service=service, options=options)
     driver.maximize_window()
     driver.implicitly_wait(0)
